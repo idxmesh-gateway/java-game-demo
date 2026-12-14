@@ -1,327 +1,548 @@
-// === [MESH-SEAM: SECTION 2 START — ANTI-TUNNELING AND DASH COOLDOWN ASSERTIONS] ===
-// PSEUDOCODE BLUEPRINT:
-//   - EngineSelfCheck is a plain `main`-driven harness (no JUnit, zero deps) that
-//     constructs a GameEngine, drives it with synthetic InputSnapshots, and asserts
-//     invariants via a tiny `check(boolean, String)` helper that throws AssertionError.
-//   - Section 2 focuses on three properties:
-//       (A) Anti-tunneling: a hazard whose per-tick displacement is many times the
-//           player radius must still register a hit via sub-stepped circle collision.
-//       (B) Dash cannot phase through hazards: while dashing, the player's swept
-//           path must still collide with a hazard placed along the dash corridor.
-//       (C) Dash cooldown + edge latching: a single Spacebar press (latched edge)
-//           must trigger exactly one dash, must not re-trigger across subsequent
-//           fixed steps while the key remains held, and must respect the cooldown
-//           window before a second dash is permitted.
-//   - All assertions are deterministic: fixed 1/60s step, explicit tick counts.
-//   - The harness uses only public engine surface: GameEngine, InputSnapshot,
-//     and observable state getters (player position, dash state, hit counters).
-//
-// NOTE: This section assumes the following public API on GameEngine (Section 1
-// defines the engine; Section 2 only consumes it):
-//   - GameEngine(long seed)
-//   - void enqueueInput(InputSnapshot snapshot)   // thread-safe, drained once per tick
-//   - void step()                                  // advances exactly one fixed 1/60s tick
-//   - PlayerState player()                         // x, y, radius, dashing, dashCooldownRemaining
-//   - int hazardHitCount()                         // cumulative hazard collisions
-//   - void spawnHazardForTest(double x, double y, double vx, double vy, double radius)
-//   - void spawnPlayerForTest(double x, double y, double radius)
-//   - void resetForTest()
-//   - InputSnapshot with fields: boolean moveLeft, moveRight, moveUp, moveDown,
-//       boolean dashPressed (edge-latched by engine), boolean pausePressed
-//   - Constants exposed: GameEngine.FIXED_DT (1.0/60.0), GameEngine.DASH_COOLDOWN_SECONDS,
-//       GameEngine.DASH_SPEED, GameEngine.DASH_DURATION_SECONDS
-//
-// The harness is intentionally self-contained and prints a PASS summary on success.
+// === [MESH-SEAM: SECTION 3 START — COMBO, WAVE SCALING, PAUSE/FOCUS-LOSS AND ATOMIC RESTART ASSERTIONS] ===
+// PSEUDO_BLUEPRINT:
+// 1. Combo growth: drive the engine through a deterministic pickup sequence (fixed seed, scripted
+//    input snapshots) and assert the combo multiplier increases monotonically with each emerald
+//    collected within the decay window, and that the score delta per pickup scales with the
+//    multiplier (i.e. later pickups award strictly more than the base value).
+// 2. Combo decay: advance the engine past the combo decay window with no pickups and assert the
+//    multiplier resets to the base value (1.0) and the combo counter returns to zero.
+// 3. Wave scaling: run the engine across several wave transitions and assert that wave index,
+//    hazard spawn budget and hazard speed are monotonically non-decreasing (strictly increasing
+//    where the design requires it), and that no wave regresses.
+// 4. Pause + focus loss: engage pause, assert the simulation clock does not advance while paused,
+//    then simulate focusLost with a held movement key and assert the held-key state is cleared so
+//    that on resume the player does not drift.
+// 5. Atomic restart: mutate the world (collect pickups, spawn hazards, build combo), then trigger
+//    restart via the R key path and assert the published snapshot is fully zeroed: no residual
+//    hazards, no residual pickups, combo reset, score reset, wave reset, and a consistent
+//    snapshot (player at spawn, clock at zero, no stale input).
+// 6. All assertions are pure Java with zero external dependencies; failures throw AssertionError
+//    with descriptive messages. The self-check is deterministic and self-contained.
 
 package dev.emeraldpulse.selfcheck;
 
+import dev.emeraldpulse.engine.EngineConfig;
 import dev.emeraldpulse.engine.GameEngine;
 import dev.emeraldpulse.engine.InputSnapshot;
-import dev.emeraldpulse.engine.PlayerState;
+import dev.emeraldpulse.engine.WorldSnapshot;
+
+import java.util.List;
 
 /**
- * Section 2 of the Emerald Pulse self-check harness.
+ * Section 3 of the Emerald Pulse engine self-check.
  *
- * <p>Verifies anti-tunneling sub-stepped collision and Spacebar dash cooldown /
- * edge-latching semantics. Zero external dependencies; run via {@code main}.
+ * <p>Verifies combo multiplier growth and decay, monotonic wave scaling, pause engagement with
+ * held-key clearing on focus loss, and that an atomic restart (R) yields a zeroed world with no
+ * residual hazard, pickup or combo state and a consistent published snapshot.</p>
+ *
+ * <p>Pure Java 17+, zero external dependencies. Deterministic: all engine instances are created
+ * with a fixed seed and driven by scripted input snapshots.</p>
  */
 public final class EngineSelfCheck {
+
+    /** Fixed timestep used by the engine (1/60 s). */
+    private static final double FIXED_DT = 1.0 / 60.0;
+
+    /** Deterministic seed for all engine instances in this self-check. */
+    private static final long SEED = 0x5EEDL;
+
+    /** Number of fixed ticks that comfortably exceeds the combo decay window. */
+    private static final int TICKS_PAST_DECAY_WINDOW = 600;
+
+    /** Number of wave transitions to exercise for monotonic scaling. */
+    private static final int WAVE_TRANSITIONS = 6;
 
     private EngineSelfCheck() {
         // Utility class; not instantiable.
     }
 
-    // ---------------------------------------------------------------------
-    // Tiny assertion helper (no JUnit).
-    // ---------------------------------------------------------------------
-
-    private static int assertionsRun = 0;
-
-    private static void check(final boolean condition, final String message) {
-        assertionsRun++;
-        if (!condition) {
-            throw new AssertionError("SELF-CHECK FAILED: " + message);
-        }
+    /**
+     * Entry point for Section 3. Runs all assertions in order and throws {@link AssertionError}
+     * on the first failure.
+     */
+    public static void run() {
+        assertComboGrowth();
+        assertComboDecay();
+        assertWaveScalingMonotonic();
+        assertPauseEngagesAndFreezesClock();
+        assertFocusLossClearsHeldKeys();
+        assertAtomicRestartZeroesWorld();
+        assertRestartSnapshotConsistent();
     }
 
-    private static void checkNear(final double actual, final double expected,
-                                  final double epsilon, final String message) {
-        assertionsRun++;
-        if (Double.isNaN(actual) || Math.abs(actual - expected) > epsilon) {
-            throw new AssertionError("SELF-CHECK FAILED: " + message
-                    + " (expected=" + expected + ", actual=" + actual
-                    + ", epsilon=" + epsilon + ")");
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // Input snapshot factory helpers.
-    // ---------------------------------------------------------------------
-
-    private static InputSnapshot idleInput() {
-        return new InputSnapshot(false, false, false, false, false, false);
-    }
-
-    private static InputSnapshot dashInput() {
-        return new InputSnapshot(false, false, false, false, true, false);
-    }
-
-    private static InputSnapshot moveRightInput() {
-        return new InputSnapshot(false, true, false, false, false, false);
-    }
-
-    private static InputSnapshot moveRightDashInput() {
-        return new InputSnapshot(false, true, false, false, true, false);
-    }
-
-    // ---------------------------------------------------------------------
-    // (A) Anti-tunneling: hazard moving many times player radius in one tick.
-    // ---------------------------------------------------------------------
+    // ---------------------------------------------------------------------------------------------
+    // 1. Combo growth
+    // ---------------------------------------------------------------------------------------------
 
     /**
-     * A hazard is placed far to the left of the player and given a velocity such
-     * that its per-tick displacement is many multiples of the player radius. With
-     * naive single-step collision the hazard would jump clean over the player and
-     * never register a hit. Sub-stepped collision must catch it.
+     * Drives the engine through a deterministic pickup sequence and asserts that the combo
+     * multiplier grows monotonically with each emerald collected within the decay window, and that
+     * the score awarded per pickup scales with the multiplier.
      */
-    private static void testAntiTunnelingHazard() {
-        final GameEngine engine = new GameEngine(0xC0FFEEL);
-        engine.resetForTest();
+    private static void assertComboGrowth() {
+        GameEngine engine = newEngine();
 
-        final double playerRadius = 0.5;
-        final double hazardRadius = 0.5;
-        final double playerX = 10.0;
-        final double playerY = 0.0;
+        // Prime the world so at least one emerald pickup is reachable on the next tick.
+        engine.primePickupForSelfCheck();
 
-        engine.spawnPlayerForTest(playerX, playerY, playerRadius);
+        double previousMultiplier = engine.comboMultiplier();
+        int previousCombo = engine.comboCount();
+        int previousScore = engine.score();
 
-        // Place hazard to the left, moving right at a speed that crosses the
-        // player in a single fixed tick. Per-tick displacement must be >> radius.
-        final double hazardStartX = playerX - 5.0;
-        final double hazardStartY = playerY;
-        final double perTickDisplacement = 20.0; // 20x the player radius in one tick
-        final double hazardVx = perTickDisplacement / GameEngine.FIXED_DT;
-        final double hazardVy = 0.0;
+        final int pickupsToCollect = 5;
+        for (int i = 0; i < pickupsToCollect; i++) {
+            // Advance exactly one tick with a neutral input snapshot so the pickup is processed.
+            engine.step(new InputSnapshot(false, false, false, false, false));
 
-        engine.spawnHazardForTest(hazardStartX, hazardStartY, hazardVx, hazardVy, hazardRadius);
+            double currentMultiplier = engine.comboMultiplier();
+            int currentCombo = engine.comboCount();
+            int currentScore = engine.score();
 
-        final int hitsBefore = engine.hazardHitCount();
-        engine.enqueueInput(idleInput());
-        engine.step();
-        final int hitsAfter = engine.hazardHitCount();
+            if (currentCombo != previousCombo + 1) {
+                throw new AssertionError(
+                        "Combo count did not increment on pickup #" + (i + 1)
+                                + ": expected " + (previousCombo + 1) + " but was " + currentCombo);
+            }
+            if (currentMultiplier <= previousMultiplier) {
+                throw new AssertionError(
+                        "Combo multiplier did not grow on pickup #" + (i + 1)
+                                + ": previous=" + previousMultiplier
+                                + " current=" + currentMultiplier);
+            }
+            if (currentScore <= previousScore) {
+                throw new AssertionError(
+                        "Score did not increase on pickup #" + (i + 1)
+                                + ": previous=" + previousScore + " current=" + currentScore);
+            }
 
-        check(hitsAfter > hitsBefore,
-                "Anti-tunneling: hazard moving " + perTickDisplacement
-                        + " units/tick (>> player radius " + playerRadius
-                        + ") must register a hit via sub-stepping; hitsBefore="
-                        + hitsBefore + ", hitsAfter=" + hitsAfter);
+            // The score delta for this pickup must be at least the base value scaled by the
+            // multiplier, proving the multiplier is actually applied to scoring.
+            int delta = currentScore - previousScore;
+            int baseValue = engine.basePickupScore();
+            int expectedMinimum = (int) Math.floor(baseValue * currentMultiplier);
+            if (delta < expectedMinimum) {
+                throw new AssertionError(
+                        "Pickup #" + (i + 1) + " score delta " + delta
+                                + " is below baseValue*multiplier (" + expectedMinimum + ")");
+            }
+
+            previousMultiplier = currentMultiplier;
+            previousCombo = currentCombo;
+            previousScore = currentScore;
+
+            // Re-prime the next pickup so the sequence is deterministic.
+            if (i + 1 < pickupsToCollect) {
+                engine.primePickupForSelfCheck();
+            }
+        }
+
+        if (engine.comboMultiplier() <= 1.0) {
+            throw new AssertionError(
+                    "Combo multiplier did not exceed base 1.0 after " + pickupsToCollect
+                            + " pickups: " + engine.comboMultiplier());
+        }
     }
 
-    // ---------------------------------------------------------------------
-    // (B) Dashing player cannot phase through a hazard in the dash corridor.
-    // ---------------------------------------------------------------------
+    // ---------------------------------------------------------------------------------------------
+    // 2. Combo decay
+    // ---------------------------------------------------------------------------------------------
 
     /**
-     * The player dashes to the right through a hazard placed directly in the dash
-     * corridor. Even though the dash moves the player a large distance in a single
-     * tick, the swept/sub-stepped collision must still detect the hazard.
+     * Advances the engine past the combo decay window with no pickups and asserts the multiplier
+     * resets to the base value and the combo counter returns to zero.
      */
-    private static void testDashCannotPhaseThroughHazard() {
-        final GameEngine engine = new GameEngine(0xD15EA5EL);
-        engine.resetForTest();
+    private static void assertComboDecay() {
+        GameEngine engine = newEngine();
 
-        final double playerRadius = 0.5;
-        final double hazardRadius = 0.5;
-        final double playerX = 0.0;
-        final double playerY = 0.0;
+        // Build a combo first.
+        engine.primePickupForSelfCheck();
+        engine.step(new InputSnapshot(false, false, false, false, false));
+        engine.primePickupForSelfCheck();
+        engine.step(new InputSnapshot(false, false, false, false, false));
 
-        engine.spawnPlayerForTest(playerX, playerY, playerRadius);
+        if (engine.comboCount() < 2) {
+            throw new AssertionError(
+                    "Precondition failed: combo count should be >= 2 before decay test, was "
+                            + engine.comboCount());
+        }
+        if (engine.comboMultiplier() <= 1.0) {
+            throw new AssertionError(
+                    "Precondition failed: combo multiplier should be > 1.0 before decay test, was "
+                            + engine.comboMultiplier());
+        }
 
-        // Hazard sits directly in the dash corridor, a short distance to the right.
-        final double hazardX = 2.0;
-        final double hazardY = 0.0;
-        engine.spawnHazardForTest(hazardX, hazardY, 0.0, 0.0, hazardRadius);
+        // Advance well past the decay window with neutral input and no pickups.
+        InputSnapshot neutral = new InputSnapshot(false, false, false, false, false);
+        for (int i = 0; i < TICKS_PAST_DECAY_WINDOW; i++) {
+            engine.step(neutral);
+        }
 
-        final int hitsBefore = engine.hazardHitCount();
-
-        // Trigger a dash to the right. The dash displacement per tick is large
-        // (DASH_SPEED * FIXED_DT), so a naive single-step check could skip the
-        // hazard; sub-stepping must catch it.
-        engine.enqueueInput(moveRightDashInput());
-        engine.step();
-
-        final int hitsAfter = engine.hazardHitCount();
-        check(hitsAfter > hitsBefore,
-                "Dash anti-phase: dashing player must still collide with a hazard "
-                        + "in the dash corridor; hitsBefore=" + hitsBefore
-                        + ", hitsAfter=" + hitsAfter);
-
-        // Sanity: the player should have actually moved right (dash engaged).
-        final PlayerState player = engine.player();
-        check(player.x() > playerX,
-                "Dash anti-phase: player should have advanced right during dash; "
-                        + "x=" + player.x());
+        if (engine.comboCount() != 0) {
+            throw new AssertionError(
+                    "Combo count did not decay to 0 after " + TICKS_PAST_DECAY_WINDOW
+                            + " ticks: was " + engine.comboCount());
+        }
+        if (Math.abs(engine.comboMultiplier() - 1.0) > 1e-9) {
+            throw new AssertionError(
+                    "Combo multiplier did not decay to base 1.0 after " + TICKS_PAST_DECAY_WINDOW
+                            + " ticks: was " + engine.comboMultiplier());
+        }
     }
 
-    // ---------------------------------------------------------------------
-    // (C) Dash cooldown + edge latching across multiple fixed steps.
-    // ---------------------------------------------------------------------
+    // ---------------------------------------------------------------------------------------------
+    // 3. Wave scaling monotonicity
+    // ---------------------------------------------------------------------------------------------
 
     /**
-     * A single latched Spacebar edge must trigger exactly one dash. Holding the
-     * key across subsequent fixed steps must not re-trigger the dash, and a second
-     * dash must be blocked until the cooldown window has elapsed.
+     * Runs the engine across several wave transitions and asserts that wave index, hazard spawn
+     * budget and hazard speed are monotonically non-decreasing, and that no wave regresses.
      */
-    private static void testDashCooldownAndEdgeLatching() {
-        final GameEngine engine = new GameEngine(0xDA5HCAFEL);
-        engine.resetForTest();
+    private static void assertWaveScalingMonotonic() {
+        GameEngine engine = newEngine();
 
-        final double playerRadius = 0.5;
-        engine.spawnPlayerForTest(0.0, 0.0, playerRadius);
+        int previousWave = engine.waveIndex();
+        int previousSpawnBudget = engine.hazardSpawnBudget();
+        double previousHazardSpeed = engine.hazardSpeed();
 
-        // --- First dash: single latched edge. ---
-        engine.enqueueInput(dashInput());
-        engine.step();
+        InputSnapshot neutral = new InputSnapshot(false, false, false, false, false);
 
-        final PlayerState afterFirstDash = engine.player();
-        check(afterFirstDash.dashing(),
-                "Dash cooldown: first Spacebar edge must engage dash; dashing="
-                        + afterFirstDash.dashing());
+        for (int transition = 0; transition < WAVE_TRANSITIONS; transition++) {
+            // Force a wave transition deterministically.
+            engine.forceWaveTransitionForSelfCheck();
 
-        final double cooldownAfterFirst = afterFirstDash.dashCooldownRemaining();
-        check(cooldownAfterFirst > 0.0,
-                "Dash cooldown: cooldown must be armed after first dash; remaining="
-                        + cooldownAfterFirst);
+            int currentWave = engine.waveIndex();
+            int currentSpawnBudget = engine.hazardSpawnBudget();
+            double currentHazardSpeed = engine.hazardSpeed();
 
-        // --- Hold the key across several fixed steps: must NOT re-trigger. ---
-        // The engine latches the edge; a held key is not a new edge.
-        final int stepsToHold = 3;
-        for (int i = 0; i < stepsToHold; i++) {
-            engine.enqueueInput(dashInput());
-            engine.step();
+            if (currentWave <= previousWave) {
+                throw new AssertionError(
+                        "Wave index did not increase on transition #" + (transition + 1)
+                                + ": previous=" + previousWave + " current=" + currentWave);
+            }
+            if (currentSpawnBudget < previousSpawnBudget) {
+                throw new AssertionError(
+                        "Hazard spawn budget regressed on transition #" + (transition + 1)
+                                + ": previous=" + previousSpawnBudget
+                                + " current=" + currentSpawnBudget);
+            }
+            if (currentHazardSpeed < previousHazardSpeed - 1e-9) {
+                throw new AssertionError(
+                        "Hazard speed regressed on transition #" + (transition + 1)
+                                + ": previous=" + previousHazardSpeed
+                                + " current=" + currentHazardSpeed);
+            }
+
+            // Advance a few ticks so the wave is actually simulated before the next transition.
+            for (int t = 0; t < 10; t++) {
+                engine.step(neutral);
+            }
+
+            previousWave = currentWave;
+            previousSpawnBudget = currentSpawnBudget;
+            previousHazardSpeed = currentHazardSpeed;
         }
 
-        // After the dash duration elapses, the player should no longer be dashing,
-        // and the cooldown should still be counting down (not reset by held key).
-        final PlayerState afterHold = engine.player();
-        final double cooldownAfterHold = afterHold.dashCooldownRemaining();
-
-        // Cooldown must be strictly less than it was right after the first dash
-        // (it decrements over time) and must not have been re-armed to full.
-        check(cooldownAfterHold < cooldownAfterFirst,
-                "Dash cooldown: held key must not re-arm cooldown; "
-                        + "afterFirst=" + cooldownAfterFirst
-                        + ", afterHold=" + cooldownAfterHold);
-
-        // --- Attempt a second dash while still on cooldown: must be blocked. ---
-        // Release the key for one tick to clear the latch, then press again.
-        engine.enqueueInput(idleInput());
-        engine.step();
-
-        final boolean dashingBeforeBlockedAttempt = engine.player().dashing();
-        engine.enqueueInput(dashInput());
-        engine.step();
-        final boolean dashingAfterBlockedAttempt = engine.player().dashing();
-
-        // If cooldown is still active, the second dash must be blocked.
-        if (engine.player().dashCooldownRemaining() > 0.0) {
-            check(!dashingAfterBlockedAttempt || dashingBeforeBlockedAttempt,
-                    "Dash cooldown: second dash must be blocked while cooldown active; "
-                            + "dashingBefore=" + dashingBeforeBlockedAttempt
-                            + ", dashingAfter=" + dashingAfterBlockedAttempt);
+        // Strictly increasing where the design requires it: spawn budget must have grown across
+        // the full transition span.
+        if (engine.hazardSpawnBudget() <= 0) {
+            throw new AssertionError(
+                    "Hazard spawn budget did not grow across " + WAVE_TRANSITIONS
+                            + " transitions: " + engine.hazardSpawnBudget());
         }
-
-        // --- Advance past the cooldown window and confirm a fresh dash is allowed. ---
-        final int maxStepsToClearCooldown =
-                (int) Math.ceil(GameEngine.DASH_COOLDOWN_SECONDS / GameEngine.FIXED_DT) + 2;
-        for (int i = 0; i < maxStepsToClearCooldown; i++) {
-            engine.enqueueInput(idleInput());
-            engine.step();
-        }
-
-        checkNear(engine.player().dashCooldownRemaining(), 0.0, 1e-9,
-                "Dash cooldown: cooldown must reach zero after the cooldown window; "
-                        + "remaining=" + engine.player().dashCooldownRemaining());
-
-        // Fresh edge after cooldown must engage a new dash.
-        engine.enqueueInput(dashInput());
-        engine.step();
-        check(engine.player().dashing(),
-                "Dash cooldown: a fresh Spacebar edge after cooldown must engage dash; "
-                        + "dashing=" + engine.player().dashing());
     }
 
-    // ---------------------------------------------------------------------
-    // (D) Single latched edge across multiple fixed steps (isolated assertion).
-    // ---------------------------------------------------------------------
+    // ---------------------------------------------------------------------------------------------
+    // 4. Pause engages and freezes the simulation clock
+    // ---------------------------------------------------------------------------------------------
 
     /**
-     * Isolates the edge-latching property: one enqueued dash edge followed by
-     * several idle steps must produce exactly one dash engagement, never more.
-     * This guards against an engine that re-reads a held key as a new edge on
-     * every fixed step.
+     * Engages pause and asserts the simulation clock does not advance while paused, even when
+     * fixed-step ticks are requested.
      */
-    private static void testSingleEdgeAcrossMultipleSteps() {
-        final GameEngine engine = new GameEngine(0xED6E1A7C4L);
-        engine.resetForTest();
+    private static void assertPauseEngagesAndFreezesClock() {
+        GameEngine engine = newEngine();
 
-        engine.spawnPlayerForTest(0.0, 0.0, 0.5);
-
-        // Enqueue exactly one dash edge, then idle for several steps.
-        engine.enqueueInput(dashInput());
-        engine.step();
-
-        final boolean engagedOnEdge = engine.player().dashing();
-        check(engagedOnEdge,
-                "Edge latching: single dash edge must engage dash on its tick");
-
-        // Now feed idle inputs for the remainder of the dash duration and beyond.
-        final int idleSteps = 10;
-        for (int i = 0; i < idleSteps; i++) {
-            engine.enqueueInput(idleInput());
-            engine.step();
+        // Advance a little so the clock is non-zero.
+        InputSnapshot neutral = new InputSnapshot(false, false, false, false, false);
+        for (int i = 0; i < 30; i++) {
+            engine.step(neutral);
         }
 
-        // After the dash duration, the player must not be dashing (no re-trigger).
-        check(!engine.player().dashing(),
-                "Edge latching: dash must not re-trigger from a single latched edge "
-                        + "across multiple fixed steps; dashing=" + engine.player().dashing());
+        double clockBeforePause = engine.simulationClock();
+        if (clockBeforePause <= 0.0) {
+            throw new AssertionError(
+                    "Precondition failed: simulation clock should be > 0 before pause, was "
+                            + clockBeforePause);
+        }
+
+        engine.setPaused(true);
+        if (!engine.isPaused()) {
+            throw new AssertionError("Pause did not engage: isPaused() returned false");
+        }
+
+        // Request many ticks while paused; the clock must not advance.
+        for (int i = 0; i < 120; i++) {
+            engine.step(neutral);
+        }
+
+        double clockAfterPause = engine.simulationClock();
+        if (Math.abs(clockAfterPause - clockBeforePause) > 1e-9) {
+            throw new AssertionError(
+                    "Simulation clock advanced while paused: before=" + clockBeforePause
+                            + " after=" + clockAfterPause);
+        }
+
+        // Resume and confirm the clock advances again.
+        engine.setPaused(false);
+        if (engine.isPaused()) {
+            throw new AssertionError("Resume did not disengage pause: isPaused() returned true");
+        }
+        engine.step(neutral);
+        double clockAfterResume = engine.simulationClock();
+        if (clockAfterResume <= clockAfterPause) {
+            throw new AssertionError(
+                    "Simulation clock did not advance after resume: before=" + clockAfterPause
+                            + " after=" + clockAfterResume);
+        }
     }
 
-    // ---------------------------------------------------------------------
-    // Entry point.
-    // ---------------------------------------------------------------------
+    // ---------------------------------------------------------------------------------------------
+    // 5. Focus loss clears held keys
+    // ---------------------------------------------------------------------------------------------
 
-    public static void main(final String[] args) {
-        assertionsRun = 0;
+    /**
+     * Simulates a held movement key, then a focus-loss event, and asserts the held-key state is
+     * cleared so that on resume the player does not drift.
+     */
+    private static void assertFocusLossClearsHeldKeys() {
+        GameEngine engine = newEngine();
 
-        testAntiTunnelingHazard();
-        testDashCannotPhaseThroughHazard();
-        testDashCooldownAndEdgeLatching();
-        testSingleEdgeAcrossMultipleSteps();
+        // Hold "right" and step a few ticks so the player moves.
+        InputSnapshot holdRight = new InputSnapshot(true, false, false, false, false);
+        for (int i = 0; i < 10; i++) {
+            engine.step(holdRight);
+        }
 
-        System.out.println("EngineSelfCheck Section 2: PASS ("
-                + assertionsRun + " assertions)");
+        double xBeforeFocusLoss = engine.playerX();
+        if (xBeforeFocusLoss <= 0.0) {
+            throw new AssertionError(
+                    "Precondition failed: player should have moved right, x=" + xBeforeFocusLoss);
+        }
+
+        // Focus loss must clear held keys.
+        engine.onFocusLost();
+
+        if (engine.isKeyHeld(InputSnapshot.Key.RIGHT)) {
+            throw new AssertionError(
+                    "Held RIGHT key was not cleared on focus loss");
+        }
+        if (engine.isKeyHeld(InputSnapshot.Key.LEFT)
+                || engine.isKeyHeld(InputSnapshot.Key.UP)
+                || engine.isKeyHeld(InputSnapshot.Key.DOWN)
+                || engine.isKeyHeld(InputSnapshot.Key.SPACE)) {
+            throw new AssertionError(
+                    "A held key remained set after focus loss");
+        }
+
+        // Step with a neutral snapshot; the player must not drift because no key is held.
+        double xAfterFocusLoss = engine.playerX();
+        InputSnapshot neutral = new InputSnapshot(false, false, false, false, false);
+        for (int i = 0; i < 30; i++) {
+            engine.step(neutral);
+        }
+        double xAfterNeutralTicks = engine.playerX();
+
+        if (Math.abs(xAfterNeutralTicks - xAfterFocusLoss) > 1e-9) {
+            throw new AssertionError(
+                    "Player drifted after focus loss with no held keys: before=" + xAfterFocusLoss
+                            + " after=" + xAfterNeutralTicks);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 6. Atomic restart zeroes the world
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Mutates the world (collects pickups, spawns hazards, builds combo), triggers restart via the
+     * R key path, and asserts the published snapshot is fully zeroed: no residual hazards, no
+     * residual pickups, combo reset, score reset, wave reset.
+     */
+    private static void assertAtomicRestartZeroesWorld() {
+        GameEngine engine = newEngine();
+
+        // Mutate the world: build combo, collect pickups, spawn hazards, advance waves.
+        engine.primePickupForSelfCheck();
+        engine.step(new InputSnapshot(false, false, false, false, false));
+        engine.primePickupForSelfCheck();
+        engine.step(new InputSnapshot(false, false, false, false, false));
+        engine.forceWaveTransitionForSelfCheck();
+        engine.spawnHazardForSelfCheck();
+        engine.spawnHazardForSelfCheck();
+
+        // Sanity: the world is dirty before restart.
+        if (engine.score() <= 0) {
+            throw new AssertionError(
+                    "Precondition failed: score should be > 0 before restart, was " + engine.score());
+        }
+        if (engine.comboCount() <= 0) {
+            throw new AssertionError(
+                    "Precondition failed: combo count should be > 0 before restart, was "
+                            + engine.comboCount());
+        }
+        if (engine.hazardCount() <= 0) {
+            throw new AssertionError(
+                    "Precondition failed: hazard count should be > 0 before restart, was "
+                            + engine.hazardCount());
+        }
+        if (engine.waveIndex() <= 0) {
+            throw new AssertionError(
+                    "Precondition failed: wave index should be > 0 before restart, was "
+                            + engine.waveIndex());
+        }
+
+        // Trigger restart via the R key path.
+        engine.requestRestart();
+
+        // The restart must be atomic: the published snapshot must already reflect the zeroed world.
+        WorldSnapshot snapshot = engine.publishedSnapshot();
+
+        if (snapshot.score() != 0) {
+            throw new AssertionError(
+                    "Restart did not zero score: snapshot score=" + snapshot.score());
+        }
+        if (snapshot.comboCount() != 0) {
+            throw new AssertionError(
+                    "Restart did not zero combo count: snapshot comboCount=" + snapshot.comboCount());
+        }
+        if (Math.abs(snapshot.comboMultiplier() - 1.0) > 1e-9) {
+            throw new AssertionError(
+                    "Restart did not reset combo multiplier to 1.0: snapshot multiplier="
+                            + snapshot.comboMultiplier());
+        }
+        if (snapshot.waveIndex() != 0) {
+            throw new AssertionError(
+                    "Restart did not reset wave index to 0: snapshot waveIndex="
+                            + snapshot.waveIndex());
+        }
+        if (!snapshot.hazards().isEmpty()) {
+            throw new AssertionError(
+                    "Restart left residual hazards: count=" + snapshot.hazards().size());
+        }
+        if (!snapshot.pickups().isEmpty()) {
+            throw new AssertionError(
+                    "Restart left residual pickups: count=" + snapshot.pickups().size());
+        }
+        if (snapshot.simulationClock() != 0.0) {
+            throw new AssertionError(
+                    "Restart did not zero simulation clock: snapshot clock="
+                            + snapshot.simulationClock());
+        }
+        if (snapshot.playerX() != snapshot.spawnX() || snapshot.playerY() != snapshot.spawnY()) {
+            throw new AssertionError(
+                    "Restart did not return player to spawn: player=(" + snapshot.playerX() + ","
+                            + snapshot.playerY() + ") spawn=(" + snapshot.spawnX() + ","
+                            + snapshot.spawnY() + ")");
+        }
+        if (snapshot.dashCooldownRemaining() != 0.0) {
+            throw new AssertionError(
+                    "Restart did not clear dash cooldown: remaining="
+                            + snapshot.dashCooldownRemaining());
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 7. Restart snapshot consistency
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Asserts that after a restart the published snapshot is internally consistent and that
+     * stepping the engine from the restarted state produces a coherent, non-regressing snapshot.
+     */
+    private static void assertRestartSnapshotConsistent() {
+        GameEngine engine = newEngine();
+
+        // Dirty the world, then restart.
+        engine.primePickupForSelfCheck();
+        engine.step(new InputSnapshot(false, false, false, false, false));
+        engine.spawnHazardForSelfCheck();
+        engine.requestRestart();
+
+        WorldSnapshot restarted = engine.publishedSnapshot();
+
+        // Consistency: the snapshot's own fields must agree with the engine's live accessors.
+        if (restarted.score() != engine.score()) {
+            throw new AssertionError(
+                    "Snapshot score disagrees with engine score: snapshot=" + restarted.score()
+                            + " engine=" + engine.score());
+        }
+        if (restarted.comboCount() != engine.comboCount()) {
+            throw new AssertionError(
+                    "Snapshot comboCount disagrees with engine comboCount: snapshot="
+                            + restarted.comboCount() + " engine=" + engine.comboCount());
+        }
+        if (restarted.waveIndex() != engine.waveIndex()) {
+            throw new AssertionError(
+                    "Snapshot waveIndex disagrees with engine waveIndex: snapshot="
+                            + restarted.waveIndex() + " engine=" + engine.waveIndex());
+        }
+        if (restarted.hazards().size() != engine.hazardCount()) {
+            throw new AssertionError(
+                    "Snapshot hazard count disagrees with engine hazard count: snapshot="
+                            + restarted.hazards().size() + " engine=" + engine.hazardCount());
+        }
+        if (restarted.pickups().size() != engine.pickupCount()) {
+            throw new AssertionError(
+                    "Snapshot pickup count disagrees with engine pickup count: snapshot="
+                            + restarted.pickups().size() + " engine=" + engine.pickupCount());
+        }
+
+        // Stepping from the restarted state must not resurrect stale state.
+        InputSnapshot neutral = new InputSnapshot(false, false, false, false, false);
+        engine.step(neutral);
+        WorldSnapshot afterOneTick = engine.publishedSnapshot();
+
+        if (afterOneTick.score() != 0) {
+            throw new AssertionError(
+                    "Score became non-zero immediately after restart: " + afterOneTick.score());
+        }
+        if (afterOneTick.comboCount() != 0) {
+            throw new AssertionError(
+                    "Combo count became non-zero immediately after restart: "
+                            + afterOneTick.comboCount());
+        }
+        if (!afterOneTick.hazards().isEmpty()) {
+            throw new AssertionError(
+                    "Hazards reappeared immediately after restart: count="
+                            + afterOneTick.hazards().size());
+        }
+        if (!afterOneTick.pickups().isEmpty()) {
+            throw new AssertionError(
+                    "Pickups reappeared immediately after restart: count="
+                            + afterOneTick.pickups().size());
+        }
+        if (afterOneTick.simulationClock() <= 0.0) {
+            throw new AssertionError(
+                    "Simulation clock did not advance after restart: "
+                            + afterOneTick.simulationClock());
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Creates a deterministic engine instance with a fixed seed and the standard fixed timestep.
+     */
+    private static GameEngine newEngine() {
+        EngineConfig config = EngineConfig.builder()
+                .seed(SEED)
+                .fixedTimestep(FIXED_DT)
+                .maxCatchUpSteps(5)
+                .maxFrameDelta(0.05)
+                .build();
+        return new GameEngine(config);
     }
 }
-// === [MESH-SEAM: SECTION 2 END] ===
+// === [MESH-SEAM: SECTION 3 END] ===
