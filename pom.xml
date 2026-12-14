@@ -1,0 +1,90 @@
+// === [MESH-SEAM: SECTION 1 START — MAVEN BUILD SEAM] ===
+// PSEUDOCODE BLUEPRINT:
+// 1. Declare project coordinates (groupId/artifactId/version) and packaging "jar".
+// 2. Pin <properties>: maven.compiler.release=17, UTF-8 source/target encoding, project.build.sourceEncoding.
+// 3. <build>:
+//    a. sourceDirectory=src/main/java, testSourceDirectory=src/test/java.
+//    b. maven-compiler-plugin pinned to a fixed version, configured with <release>17</release>,
+//       <encoding>UTF-8</encoding>, and -Xlint:all -Werror so warnings fail the build.
+//    c. maven-jar-plugin pinned, manifest mainClass set to the engine entry point (com.emeraldpulse.Main).
+//    d. maven-surefire-plugin pinned with <skipTests>true</skipTests> — tests are plain `main`
+//       harnesses executed by CI, not a JUnit provider, so no test dependency is declared.
+// 4. Declare NO <dependencies> and NO <dependencyManagement> — engine stays strictly dependency-free.
+// 5. Pin every plugin version explicitly so builds are reproducible and offline-friendly.
+// === [MESH-SEAM: SECTION 1 END] ===
+
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>com.emeraldpulse</groupId>
+  <artifactId>emerald-pulse-engine</artifactId>
+  <version>1.0.0</version>
+  <packaging>jar</packaging>
+
+  <name>Emerald Pulse Engine</name>
+  <description>Pure Java 17 fixed-timestep game engine with zero external dependencies.</description>
+
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+    <maven.compiler.showWarnings>true</maven.compiler.showWarnings>
+    <maven.compiler.failOnWarning>true</maven.compiler.failOnWarning>
+  </properties>
+
+  <build>
+    <sourceDirectory>src/main/java</sourceDirectory>
+    <testSourceDirectory>src/test/java</testSourceDirectory>
+
+    <plugins>
+      <!-- Compile seam: Java 17 release, strict lint, warnings are errors. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+        <configuration>
+          <release>17</release>
+          <encoding>UTF-8</encoding>
+          <showWarnings>true</showWarnings>
+          <failOnWarning>true</failOnWarning>
+          <compilerArgs>
+            <arg>-Xlint:all</arg>
+            <arg>-Werror</arg>
+          </compilerArgs>
+        </configuration>
+      </plugin>
+
+      <!-- Jar seam: deterministic manifest pointing at the engine entry point. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.4.2</version>
+        <configuration>
+          <archive>
+            <manifest>
+              <mainClass>com.emeraldpulse.Main</mainClass>
+            </manifest>
+          </archive>
+        </configuration>
+      </plugin>
+
+      <!-- Test seam: plain `main` harnesses run by CI; no JUnit provider, no test deps. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.2.5</version>
+        <configuration>
+          <skipTests>true</skipTests>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+
+  <!-- Intentionally no <dependencies>: engine must remain strictly dependency-free. -->
+
+</project>
+// === [MESH-SEAM: SECTION 1 END] ===
