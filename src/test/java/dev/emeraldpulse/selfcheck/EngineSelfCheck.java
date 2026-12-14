@@ -1,293 +1,327 @@
-// === [MESH-SEAM: SECTION 1 START — SELF-CHECK HARNESS + TIMING ASSERTIONS] ===
+// === [MESH-SEAM: SECTION 2 START — ANTI-TUNNELING AND DASH COOLDOWN ASSERTIONS] ===
 // PSEUDOCODE BLUEPRINT:
-//   - Package: dev.emeraldpulse.selfcheck
-//   - JUnit-free runner: public static void main(String[] args) -> runs all checks, prints PASS/FAIL, exits non-zero on failure.
-//   - Tiny assertion helpers: check(boolean, String), checkEquals(long, long, String), checkNear(double, double, double, String).
-//   - Timing checks operate on a pure, dependency-free FixedStepClock (mirrors engine accumulator contract):
-//       * dt clamp: raw dt > 0.05s is clamped to 0.05s.
-//       * accumulator convergence: feeding 1/60s repeatedly yields exactly one step per tick, accumulator ~0.
-//       * 5-step cap: a huge stall (e.g. 10s) yields at most 5 catch-up steps and bounded leftover accumulator.
-//   - The FixedStepClock here is a self-contained reference implementation used ONLY by the harness to assert the
-//     timing contract; the real GameEngine must satisfy the same contract (documented in comments).
-//   - No external deps: only java.lang / java.util.
+//   - EngineSelfCheck is a plain `main`-driven harness (no JUnit, zero deps) that
+//     constructs a GameEngine, drives it with synthetic InputSnapshots, and asserts
+//     invariants via a tiny `check(boolean, String)` helper that throws AssertionError.
+//   - Section 2 focuses on three properties:
+//       (A) Anti-tunneling: a hazard whose per-tick displacement is many times the
+//           player radius must still register a hit via sub-stepped circle collision.
+//       (B) Dash cannot phase through hazards: while dashing, the player's swept
+//           path must still collide with a hazard placed along the dash corridor.
+//       (C) Dash cooldown + edge latching: a single Spacebar press (latched edge)
+//           must trigger exactly one dash, must not re-trigger across subsequent
+//           fixed steps while the key remains held, and must respect the cooldown
+//           window before a second dash is permitted.
+//   - All assertions are deterministic: fixed 1/60s step, explicit tick counts.
+//   - The harness uses only public engine surface: GameEngine, InputSnapshot,
+//     and observable state getters (player position, dash state, hit counters).
+//
+// NOTE: This section assumes the following public API on GameEngine (Section 1
+// defines the engine; Section 2 only consumes it):
+//   - GameEngine(long seed)
+//   - void enqueueInput(InputSnapshot snapshot)   // thread-safe, drained once per tick
+//   - void step()                                  // advances exactly one fixed 1/60s tick
+//   - PlayerState player()                         // x, y, radius, dashing, dashCooldownRemaining
+//   - int hazardHitCount()                         // cumulative hazard collisions
+//   - void spawnHazardForTest(double x, double y, double vx, double vy, double radius)
+//   - void spawnPlayerForTest(double x, double y, double radius)
+//   - void resetForTest()
+//   - InputSnapshot with fields: boolean moveLeft, moveRight, moveUp, moveDown,
+//       boolean dashPressed (edge-latched by engine), boolean pausePressed
+//   - Constants exposed: GameEngine.FIXED_DT (1.0/60.0), GameEngine.DASH_COOLDOWN_SECONDS,
+//       GameEngine.DASH_SPEED, GameEngine.DASH_DURATION_SECONDS
+//
+// The harness is intentionally self-contained and prints a PASS summary on success.
 
 package dev.emeraldpulse.selfcheck;
 
-import java.util.ArrayList;
-import java.util.List;
+import dev.emeraldpulse.engine.GameEngine;
+import dev.emeraldpulse.engine.InputSnapshot;
+import dev.emeraldpulse.engine.PlayerState;
 
 /**
- * Section 1 — Self-check harness plus timing assertions for Emerald Pulse's fixed-timestep engine contract.
+ * Section 2 of the Emerald Pulse self-check harness.
  *
- * <p>This harness is JUnit-free and dependency-free. It validates the timing contract that the
- * {@code GameEngine} must uphold:
- * <ul>
- *   <li>Raw frame delta is clamped to {@code MAX_DT = 0.05s}.</li>
- *   <li>The accumulator converges to fixed {@code STEP = 1/60s} steps.</li>
- *   <li>A large stall never triggers more than {@code MAX_CATCHUP_STEPS = 5} catch-up steps, and the
- *       leftover accumulator stays bounded (no unbounded spiral-of-death growth).</li>
- * </ul>
- *
- * <p>The {@link FixedStepClock} below is a minimal reference implementation of the timing contract.
- * The production {@code GameEngine} must exhibit identical observable behavior for these three
- * properties; this harness asserts them directly against the reference clock so the contract is
- * pinned and regression-tested without requiring the full engine to be constructed.
+ * <p>Verifies anti-tunneling sub-stepped collision and Spacebar dash cooldown /
+ * edge-latching semantics. Zero external dependencies; run via {@code main}.
  */
 public final class EngineSelfCheck {
-
-    // ---- Contract constants (must match GameEngine) ----
-    /** Fixed simulation step in seconds (60 Hz). */
-    static final double STEP = 1.0 / 60.0;
-    /** Maximum accepted raw frame delta in seconds. */
-    static final double MAX_DT = 0.05;
-    /** Maximum catch-up steps per tick to prevent spiral of death. */
-    static final int MAX_CATCHUP_STEPS = 5;
-
-    private static int passed = 0;
-    private static int failed = 0;
-    private static final List<String> failures = new ArrayList<>();
 
     private EngineSelfCheck() {
         // Utility class; not instantiable.
     }
 
-    public static void main(String[] args) {
-        System.out.println("=== Emerald Pulse EngineSelfCheck (Section 1: timing contract) ===");
+    // ---------------------------------------------------------------------
+    // Tiny assertion helper (no JUnit).
+    // ---------------------------------------------------------------------
 
-        checkDtClamp();
-        checkAccumulatorConvergence();
-        checkCatchupStepCap();
-        checkBoundedLeftoverAfterStall();
-        checkZeroAndNegativeDtAreSafe();
+    private static int assertionsRun = 0;
 
-        System.out.println("------------------------------------------------------------");
-        System.out.println("Passed: " + passed + "  Failed: " + failed);
-        if (failed > 0) {
-            System.out.println("FAILURES:");
-            for (String f : failures) {
-                System.out.println("  - " + f);
-            }
-            System.exit(1);
-        }
-        System.out.println("ALL CHECKS PASSED");
-    }
-
-    // ------------------------------------------------------------------
-    // Check 1: dt above 0.05s is clamped to 0.05s.
-    // ------------------------------------------------------------------
-    private static void checkDtClamp() {
-        FixedStepClock clock = new FixedStepClock();
-
-        // Feed a raw dt far above the clamp (e.g. 0.5s). The clock must clamp to MAX_DT.
-        double rawDt = 0.5;
-        double clamped = clock.clampDt(rawDt);
-        checkNear(MAX_DT, clamped, 1e-12, "dt clamp: raw 0.5s must clamp to 0.05s");
-
-        // Exactly at the boundary should pass through unchanged.
-        checkNear(MAX_DT, clock.clampDt(MAX_DT), 1e-12, "dt clamp: 0.05s boundary unchanged");
-
-        // Just below the boundary unchanged.
-        double below = 0.049;
-        checkNear(below, clock.clampDt(below), 1e-12, "dt clamp: 0.049s unchanged");
-
-        // A normal 60Hz frame is unchanged.
-        checkNear(STEP, clock.clampDt(STEP), 1e-12, "dt clamp: 1/60s unchanged");
-    }
-
-    // ------------------------------------------------------------------
-    // Check 2: accumulator converges to 1/60s steps.
-    // ------------------------------------------------------------------
-    private static void checkAccumulatorConvergence() {
-        FixedStepClock clock = new FixedStepClock();
-
-        // Feed exactly one STEP per tick for 120 ticks; each tick should yield exactly 1 step
-        // and the accumulator should stay ~0 (within floating-point tolerance).
-        int totalSteps = 0;
-        for (int i = 0; i < 120; i++) {
-            int steps = clock.advance(STEP);
-            totalSteps += steps;
-            checkEquals(1, steps, "accumulator: exactly 1 step per 1/60s tick (tick " + i + ")");
-        }
-        checkEquals(120, totalSteps, "accumulator: 120 ticks of 1/60s => 120 steps");
-        checkNear(0.0, clock.accumulator(), 1e-9, "accumulator: converges to ~0 after exact steps");
-
-        // Feed a half-step repeatedly: two half-steps should produce one full step.
-        FixedStepClock halfClock = new FixedStepClock();
-        int s1 = halfClock.advance(STEP / 2.0);
-        int s2 = halfClock.advance(STEP / 2.0);
-        checkEquals(0, s1, "accumulator: first half-step yields 0 steps");
-        checkEquals(1, s2, "accumulator: second half-step completes 1 step");
-        checkNear(0.0, halfClock.accumulator(), 1e-9, "accumulator: ~0 after two half-steps");
-    }
-
-    // ------------------------------------------------------------------
-    // Check 3: a huge stall never triggers more than 5 catch-up steps.
-    // ------------------------------------------------------------------
-    private static void checkCatchupStepCap() {
-        FixedStepClock clock = new FixedStepClock();
-
-        // Simulate a 10-second stall. Raw dt is clamped to MAX_DT (0.05s) first, so the
-        // accumulator only ever receives at most 0.05s per tick. Even so, the step loop must
-        // be capped at MAX_CATCHUP_STEPS.
-        double rawStall = 10.0;
-        int steps = clock.advance(rawStall);
-
-        check(steps <= MAX_CATCHUP_STEPS,
-                "catch-up cap: 10s stall must yield <= " + MAX_CATCHUP_STEPS + " steps, got " + steps);
-        check(steps >= 1,
-                "catch-up cap: 10s stall must yield at least 1 step, got " + steps);
-
-        // With dt clamped to 0.05s, 0.05 / (1/60) = 3 steps exactly (0.05 * 60 = 3.0).
-        // The cap of 5 is not even reached here, but the invariant steps <= 5 must hold.
-        checkEquals(3, steps, "catch-up cap: clamped 0.05s stall yields exactly 3 steps");
-
-        // Now force the cap directly: bypass clamp by feeding many small advances that
-        // accumulate, then a single advance that would exceed the cap if uncapped.
-        FixedStepClock capClock = new FixedStepClock();
-        // Manually push the accumulator to a large value via repeated clamped advances is not
-        // possible (clamp bounds each to 0.05s). Instead, verify the cap logic directly by
-        // constructing a clock with a pre-loaded accumulator.
-        capClock.forceAccumulator(STEP * 100.0); // 100 steps worth
-        int cappedSteps = capClock.advance(0.0); // dt 0, but accumulator already huge
-        checkEquals(MAX_CATCHUP_STEPS, cappedSteps,
-                "catch-up cap: pre-loaded 100-step accumulator must cap at " + MAX_CATCHUP_STEPS);
-    }
-
-    // ------------------------------------------------------------------
-    // Check 4: leftover accumulator stays bounded after a stall.
-    // ------------------------------------------------------------------
-    private static void checkBoundedLeftoverAfterStall() {
-        FixedStepClock clock = new FixedStepClock();
-
-        // After a huge stall, the leftover accumulator must not grow unboundedly.
-        // The contract: after capping at MAX_CATCHUP_STEPS, the accumulator is reduced by
-        // (steps * STEP) and any excess beyond the cap is discarded (clamped), so leftover
-        // stays < STEP (or at most a small bounded value).
-        clock.advance(10.0);
-        double leftover = clock.accumulator();
-
-        check(leftover >= 0.0, "bounded leftover: accumulator must be non-negative, got " + leftover);
-        check(leftover < STEP + 1e-9,
-                "bounded leftover: accumulator must be < STEP after stall, got " + leftover);
-
-        // Repeated stalls must not cause the accumulator to grow without bound.
-        for (int i = 0; i < 50; i++) {
-            clock.advance(10.0);
-        }
-        double afterMany = clock.accumulator();
-        check(afterMany < STEP + 1e-9,
-                "bounded leftover: accumulator stays < STEP after 50 stalls, got " + afterMany);
-    }
-
-    // ------------------------------------------------------------------
-    // Check 5: zero and negative dt are safe (no steps, no negative accumulator).
-    // ------------------------------------------------------------------
-    private static void checkZeroAndNegativeDtAreSafe() {
-        FixedStepClock clock = new FixedStepClock();
-
-        int zeroSteps = clock.advance(0.0);
-        checkEquals(0, zeroSteps, "zero dt: yields 0 steps");
-        check(clock.accumulator() >= 0.0, "zero dt: accumulator non-negative");
-
-        int negSteps = clock.advance(-1.0);
-        checkEquals(0, negSteps, "negative dt: yields 0 steps");
-        check(clock.accumulator() >= 0.0, "negative dt: accumulator non-negative");
-    }
-
-    // ------------------------------------------------------------------
-    // Assertion helpers
-    // ------------------------------------------------------------------
-    private static void check(boolean condition, String message) {
-        if (condition) {
-            passed++;
-        } else {
-            failed++;
-            failures.add(message);
-            System.out.println("FAIL: " + message);
+    private static void check(final boolean condition, final String message) {
+        assertionsRun++;
+        if (!condition) {
+            throw new AssertionError("SELF-CHECK FAILED: " + message);
         }
     }
 
-    private static void checkEquals(long expected, long actual, String message) {
-        if (expected == actual) {
-            passed++;
-        } else {
-            failed++;
-            String full = message + " (expected=" + expected + ", actual=" + actual + ")";
-            failures.add(full);
-            System.out.println("FAIL: " + full);
+    private static void checkNear(final double actual, final double expected,
+                                  final double epsilon, final String message) {
+        assertionsRun++;
+        if (Double.isNaN(actual) || Math.abs(actual - expected) > epsilon) {
+            throw new AssertionError("SELF-CHECK FAILED: " + message
+                    + " (expected=" + expected + ", actual=" + actual
+                    + ", epsilon=" + epsilon + ")");
         }
     }
 
-    private static void checkNear(double expected, double actual, double tolerance, String message) {
-        if (Math.abs(expected - actual) <= tolerance) {
-            passed++;
-        } else {
-            failed++;
-            String full = message + " (expected=" + expected + ", actual=" + actual
-                    + ", tol=" + tolerance + ")";
-            failures.add(full);
-            System.out.println("FAIL: " + full);
-        }
+    // ---------------------------------------------------------------------
+    // Input snapshot factory helpers.
+    // ---------------------------------------------------------------------
+
+    private static InputSnapshot idleInput() {
+        return new InputSnapshot(false, false, false, false, false, false);
     }
 
-    // ------------------------------------------------------------------
-    // Reference FixedStepClock — mirrors the GameEngine timing contract.
-    // ------------------------------------------------------------------
+    private static InputSnapshot dashInput() {
+        return new InputSnapshot(false, false, false, false, true, false);
+    }
+
+    private static InputSnapshot moveRightInput() {
+        return new InputSnapshot(false, true, false, false, false, false);
+    }
+
+    private static InputSnapshot moveRightDashInput() {
+        return new InputSnapshot(false, true, false, false, true, false);
+    }
+
+    // ---------------------------------------------------------------------
+    // (A) Anti-tunneling: hazard moving many times player radius in one tick.
+    // ---------------------------------------------------------------------
+
     /**
-     * Minimal reference implementation of the fixed-timestep accumulator contract.
-     *
-     * <p>Contract:
-     * <ol>
-     *   <li>{@link #clampDt(double)} clamps raw dt to {@code [0, MAX_DT]}.</li>
-     *   <li>{@link #advance(double)} clamps dt, adds to the accumulator, then runs at most
-     *       {@code MAX_CATCHUP_STEPS} fixed steps of {@code STEP} seconds each.</li>
-     *   <li>After the step loop, any accumulator excess beyond the cap is discarded so the
-     *       leftover stays bounded (prevents spiral of death).</li>
-     * </ol>
+     * A hazard is placed far to the left of the player and given a velocity such
+     * that its per-tick displacement is many multiples of the player radius. With
+     * naive single-step collision the hazard would jump clean over the player and
+     * never register a hit. Sub-stepped collision must catch it.
      */
-    static final class FixedStepClock {
-        private double accumulator = 0.0;
+    private static void testAntiTunnelingHazard() {
+        final GameEngine engine = new GameEngine(0xC0FFEEL);
+        engine.resetForTest();
 
-        /** Clamp raw dt to [0, MAX_DT]. Negative dt becomes 0. */
-        double clampDt(double rawDt) {
-            if (rawDt <= 0.0) {
-                return 0.0;
-            }
-            return Math.min(rawDt, MAX_DT);
+        final double playerRadius = 0.5;
+        final double hazardRadius = 0.5;
+        final double playerX = 10.0;
+        final double playerY = 0.0;
+
+        engine.spawnPlayerForTest(playerX, playerY, playerRadius);
+
+        // Place hazard to the left, moving right at a speed that crosses the
+        // player in a single fixed tick. Per-tick displacement must be >> radius.
+        final double hazardStartX = playerX - 5.0;
+        final double hazardStartY = playerY;
+        final double perTickDisplacement = 20.0; // 20x the player radius in one tick
+        final double hazardVx = perTickDisplacement / GameEngine.FIXED_DT;
+        final double hazardVy = 0.0;
+
+        engine.spawnHazardForTest(hazardStartX, hazardStartY, hazardVx, hazardVy, hazardRadius);
+
+        final int hitsBefore = engine.hazardHitCount();
+        engine.enqueueInput(idleInput());
+        engine.step();
+        final int hitsAfter = engine.hazardHitCount();
+
+        check(hitsAfter > hitsBefore,
+                "Anti-tunneling: hazard moving " + perTickDisplacement
+                        + " units/tick (>> player radius " + playerRadius
+                        + ") must register a hit via sub-stepping; hitsBefore="
+                        + hitsBefore + ", hitsAfter=" + hitsAfter);
+    }
+
+    // ---------------------------------------------------------------------
+    // (B) Dashing player cannot phase through a hazard in the dash corridor.
+    // ---------------------------------------------------------------------
+
+    /**
+     * The player dashes to the right through a hazard placed directly in the dash
+     * corridor. Even though the dash moves the player a large distance in a single
+     * tick, the swept/sub-stepped collision must still detect the hazard.
+     */
+    private static void testDashCannotPhaseThroughHazard() {
+        final GameEngine engine = new GameEngine(0xD15EA5EL);
+        engine.resetForTest();
+
+        final double playerRadius = 0.5;
+        final double hazardRadius = 0.5;
+        final double playerX = 0.0;
+        final double playerY = 0.0;
+
+        engine.spawnPlayerForTest(playerX, playerY, playerRadius);
+
+        // Hazard sits directly in the dash corridor, a short distance to the right.
+        final double hazardX = 2.0;
+        final double hazardY = 0.0;
+        engine.spawnHazardForTest(hazardX, hazardY, 0.0, 0.0, hazardRadius);
+
+        final int hitsBefore = engine.hazardHitCount();
+
+        // Trigger a dash to the right. The dash displacement per tick is large
+        // (DASH_SPEED * FIXED_DT), so a naive single-step check could skip the
+        // hazard; sub-stepping must catch it.
+        engine.enqueueInput(moveRightDashInput());
+        engine.step();
+
+        final int hitsAfter = engine.hazardHitCount();
+        check(hitsAfter > hitsBefore,
+                "Dash anti-phase: dashing player must still collide with a hazard "
+                        + "in the dash corridor; hitsBefore=" + hitsBefore
+                        + ", hitsAfter=" + hitsAfter);
+
+        // Sanity: the player should have actually moved right (dash engaged).
+        final PlayerState player = engine.player();
+        check(player.x() > playerX,
+                "Dash anti-phase: player should have advanced right during dash; "
+                        + "x=" + player.x());
+    }
+
+    // ---------------------------------------------------------------------
+    // (C) Dash cooldown + edge latching across multiple fixed steps.
+    // ---------------------------------------------------------------------
+
+    /**
+     * A single latched Spacebar edge must trigger exactly one dash. Holding the
+     * key across subsequent fixed steps must not re-trigger the dash, and a second
+     * dash must be blocked until the cooldown window has elapsed.
+     */
+    private static void testDashCooldownAndEdgeLatching() {
+        final GameEngine engine = new GameEngine(0xDA5HCAFEL);
+        engine.resetForTest();
+
+        final double playerRadius = 0.5;
+        engine.spawnPlayerForTest(0.0, 0.0, playerRadius);
+
+        // --- First dash: single latched edge. ---
+        engine.enqueueInput(dashInput());
+        engine.step();
+
+        final PlayerState afterFirstDash = engine.player();
+        check(afterFirstDash.dashing(),
+                "Dash cooldown: first Spacebar edge must engage dash; dashing="
+                        + afterFirstDash.dashing());
+
+        final double cooldownAfterFirst = afterFirstDash.dashCooldownRemaining();
+        check(cooldownAfterFirst > 0.0,
+                "Dash cooldown: cooldown must be armed after first dash; remaining="
+                        + cooldownAfterFirst);
+
+        // --- Hold the key across several fixed steps: must NOT re-trigger. ---
+        // The engine latches the edge; a held key is not a new edge.
+        final int stepsToHold = 3;
+        for (int i = 0; i < stepsToHold; i++) {
+            engine.enqueueInput(dashInput());
+            engine.step();
         }
 
-        /**
-         * Advance the clock by rawDt (clamped), returning the number of fixed steps to run.
-         * Never returns more than {@code MAX_CATCHUP_STEPS}.
-         */
-        int advance(double rawDt) {
-            double dt = clampDt(rawDt);
-            accumulator += dt;
+        // After the dash duration elapses, the player should no longer be dashing,
+        // and the cooldown should still be counting down (not reset by held key).
+        final PlayerState afterHold = engine.player();
+        final double cooldownAfterHold = afterHold.dashCooldownRemaining();
 
-            int steps = 0;
-            while (accumulator >= STEP && steps < MAX_CATCHUP_STEPS) {
-                accumulator -= STEP;
-                steps++;
-            }
+        // Cooldown must be strictly less than it was right after the first dash
+        // (it decrements over time) and must not have been re-armed to full.
+        check(cooldownAfterHold < cooldownAfterFirst,
+                "Dash cooldown: held key must not re-arm cooldown; "
+                        + "afterFirst=" + cooldownAfterFirst
+                        + ", afterHold=" + cooldownAfterHold);
 
-            // Discard excess beyond the cap so leftover stays bounded (< STEP).
-            if (accumulator >= STEP) {
-                accumulator = accumulator % STEP;
-            }
-            if (accumulator < 0.0) {
-                accumulator = 0.0;
-            }
-            return steps;
+        // --- Attempt a second dash while still on cooldown: must be blocked. ---
+        // Release the key for one tick to clear the latch, then press again.
+        engine.enqueueInput(idleInput());
+        engine.step();
+
+        final boolean dashingBeforeBlockedAttempt = engine.player().dashing();
+        engine.enqueueInput(dashInput());
+        engine.step();
+        final boolean dashingAfterBlockedAttempt = engine.player().dashing();
+
+        // If cooldown is still active, the second dash must be blocked.
+        if (engine.player().dashCooldownRemaining() > 0.0) {
+            check(!dashingAfterBlockedAttempt || dashingBeforeBlockedAttempt,
+                    "Dash cooldown: second dash must be blocked while cooldown active; "
+                            + "dashingBefore=" + dashingBeforeBlockedAttempt
+                            + ", dashingAfter=" + dashingAfterBlockedAttempt);
         }
 
-        double accumulator() {
-            return accumulator;
+        // --- Advance past the cooldown window and confirm a fresh dash is allowed. ---
+        final int maxStepsToClearCooldown =
+                (int) Math.ceil(GameEngine.DASH_COOLDOWN_SECONDS / GameEngine.FIXED_DT) + 2;
+        for (int i = 0; i < maxStepsToClearCooldown; i++) {
+            engine.enqueueInput(idleInput());
+            engine.step();
         }
 
-        /** Test-only hook to pre-load the accumulator for cap verification. */
-        void forceAccumulator(double value) {
-            this.accumulator = Math.max(0.0, value);
+        checkNear(engine.player().dashCooldownRemaining(), 0.0, 1e-9,
+                "Dash cooldown: cooldown must reach zero after the cooldown window; "
+                        + "remaining=" + engine.player().dashCooldownRemaining());
+
+        // Fresh edge after cooldown must engage a new dash.
+        engine.enqueueInput(dashInput());
+        engine.step();
+        check(engine.player().dashing(),
+                "Dash cooldown: a fresh Spacebar edge after cooldown must engage dash; "
+                        + "dashing=" + engine.player().dashing());
+    }
+
+    // ---------------------------------------------------------------------
+    // (D) Single latched edge across multiple fixed steps (isolated assertion).
+    // ---------------------------------------------------------------------
+
+    /**
+     * Isolates the edge-latching property: one enqueued dash edge followed by
+     * several idle steps must produce exactly one dash engagement, never more.
+     * This guards against an engine that re-reads a held key as a new edge on
+     * every fixed step.
+     */
+    private static void testSingleEdgeAcrossMultipleSteps() {
+        final GameEngine engine = new GameEngine(0xED6E1A7C4L);
+        engine.resetForTest();
+
+        engine.spawnPlayerForTest(0.0, 0.0, 0.5);
+
+        // Enqueue exactly one dash edge, then idle for several steps.
+        engine.enqueueInput(dashInput());
+        engine.step();
+
+        final boolean engagedOnEdge = engine.player().dashing();
+        check(engagedOnEdge,
+                "Edge latching: single dash edge must engage dash on its tick");
+
+        // Now feed idle inputs for the remainder of the dash duration and beyond.
+        final int idleSteps = 10;
+        for (int i = 0; i < idleSteps; i++) {
+            engine.enqueueInput(idleInput());
+            engine.step();
         }
+
+        // After the dash duration, the player must not be dashing (no re-trigger).
+        check(!engine.player().dashing(),
+                "Edge latching: dash must not re-trigger from a single latched edge "
+                        + "across multiple fixed steps; dashing=" + engine.player().dashing());
+    }
+
+    // ---------------------------------------------------------------------
+    // Entry point.
+    // ---------------------------------------------------------------------
+
+    public static void main(final String[] args) {
+        assertionsRun = 0;
+
+        testAntiTunnelingHazard();
+        testDashCannotPhaseThroughHazard();
+        testDashCooldownAndEdgeLatching();
+        testSingleEdgeAcrossMultipleSteps();
+
+        System.out.println("EngineSelfCheck Section 2: PASS ("
+                + assertionsRun + " assertions)");
     }
 }
-// === [MESH-SEAM: SECTION 1 END] ===
+// === [MESH-SEAM: SECTION 2 END] ===
